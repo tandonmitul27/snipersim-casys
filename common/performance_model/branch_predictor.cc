@@ -3,7 +3,9 @@
 #include "one_bit_branch_predictor.h"
 #include "pentium_m_branch_predictor.h"
 #include "a53branchpredictor.h"
-#include "nn_branch_predictor.h"
+#ifdef USE_TORCH
+#include "nn_branch_predictor.h"   // pulls in libtorch; only when USE_TORCH is set
+#endif
 #include "config.hpp"
 #include "stats.h"
 
@@ -52,11 +54,13 @@ BranchPredictor* BranchPredictor::create(core_id_t core_id)
       else if (type == "a53") {
           return new A53BranchPredictor("branch_predictor", core_id);
       }
+#ifdef USE_TORCH
       else if (type == "nn") {
           UInt32 batch_length = cfg->getIntArray("perf_model/branch_predictor/batch_length", core_id);
           double learning_rate = cfg->getFloatArray("perf_model/branch_predictor/learning_rate", core_id);
           return new NNBranchPredictor("branch_predictor", core_id, batch_length, learning_rate);
       }
+#endif
       else
       {
          LOG_PRINT_ERROR("Invalid branch predictor type.");

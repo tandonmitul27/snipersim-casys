@@ -3,6 +3,13 @@
 import os, sys, math, re, collections, buildstack, gnuplot, getopt, pprint, sniper_lib, sniper_config, sniper_stats
 import math
 
+# Banked-ROB power correction (default ON). McPAT models the ROB as a monolithic
+# multi-ported array that explodes at high clock; we instead feed McPAT a tiny
+# placeholder ROB (so it can't bloat the clock/wire network) and add a CACTI-7
+# banked ROB back after the run. MCPAT_ROB_FLOOR is McPAT's power-of-two minimum
+# that still produces valid output. Disable the whole flow with MCPAT_NO_BANKED_ROB=1.
+MCPAT_ROB_FLOOR = 16
+
 #ISSUE_WIDTH = 4
 #ALU_per_core = 6
 
@@ -124,6 +131,107 @@ all_names = buildstack.get_names(all_items)
 def get_all_names():
   return all_names
 
+
+def apply_banked_rob_correction(power_txt, results, cfg):
+  """Rewrite McPAT's placeholder ROB (fed at MCPAT_ROB_FLOOR entries) with a
+  CACTI-7 banked ROB, in place, and re-total the enclosing Core / Total Cores /
+  Processor blocks so the produced power.txt is the corrected report. General in
+  ROB size, frequency and pipeline width -- everything is read from the config /
+  stats (see banked_rob_model.py). No-op unless the core model is 'rob'."""
+  import banked_rob_model as brm
+  core0 = 0
+  if sniper_config.get_config(cfg, 'perf_model/core/type', core0) != 'rob':
+    return
+  entries    = int(sniper_config.get_config(cfg, 'perf_model/core/interval_timer/window_size', core0))
+  dispatch   = int(sniper_config.get_config(cfg, 'perf_model/core/interval_timer/dispatch_width', core0))
+  peak_issue = int(math.ceil(dispatch * 1.5))                 # allocate + completion writes
+  try:
+    commit = int(sniper_config.get_config(cfg, 'perf_model/core/rob_timer/commit_width', core0))
+  except Exception:
+    commit = dispatch                                          # retire reads
+  freq_ghz = float(sniper_config.get_config(cfg, 'perf_model/core/frequency', core0))
+
+  uops = results.get('rob_timer.uops_total')
+  if uops is None:
+    return
+  if not isinstance(uops, (list, tuple)):
+    uops = [uops]
+  time_fs = results.get('global.time') or results.get('barrier.global_time')
+  if isinstance(time_fs, (list, tuple)):
+    time_fs = max(time_fs)
+  time_ns = float(time_fs) / 1e6
+  if time_ns <= 0:
+    return
+
+  bm   = brm.banked_rob(entries, rd_ports=commit, wr_ports=peak_issue)
+  area = bm['area_mm2']
+  leak = bm['leak_W']
+  peak_dyn = freq_ghz * (commit * bm['read_nJ'] + peak_issue * bm['write_nJ'])  # nJ*GHz == W
+  sub, gate, subpg = leak, 0.0, leak * 0.47   # CACTI gate leakage ~0; split is cosmetic
+
+  lines = open(power_txt).read().split('\n')
+  numre = re.compile(r'(=\s*)(-?[0-9.]+(?:[eE][+-]?[0-9]+)?)')
+  def getnum(i):
+    return float(numre.search(lines[i]).group(2))
+  def setnum(i, v):
+    lines[i] = numre.sub(lambda m: '%s%.6g' % (m.group(1), v), lines[i], count=1)
+  def find_metrics(start, window, labels):
+    out = {}
+    for j in range(start, min(start + window, len(lines))):
+      s = lines[j].strip()
+      for lab in labels:
+        if lab not in out and s.startswith(lab + ' ='):
+          out[lab] = j
+    return out
+
+  M6 = ['Area', 'Peak Dynamic', 'Subthreshold Leakage',
+        'Subthreshold Leakage with power gating', 'Gate Leakage', 'Runtime Dynamic']
+  rob_hdr  = [i for i, l in enumerate(lines) if l.strip() == 'ROB:']
+  core_hdr = [i for i, l in enumerate(lines) if l.strip() == 'Core:']
+  ncores = min(len(rob_hdr), len(core_hdr), len(uops))
+  if ncores == 0:
+    return
+
+  sums = dict((k, 0.0) for k in M6)
+  for i in range(ncores):
+    rtd = uops[i] * (bm['read_nJ'] + bm['write_nJ']) / time_ns   # per-core runtime dynamic, W
+    newvals = {'Area': area, 'Peak Dynamic': peak_dyn, 'Subthreshold Leakage': sub,
+               'Subthreshold Leakage with power gating': subpg, 'Gate Leakage': gate,
+               'Runtime Dynamic': rtd}
+    rb = find_metrics(rob_hdr[i], 8, M6)
+    cm = find_metrics(core_hdr[i], 8, M6)
+    for lab in M6:
+      delta = newvals[lab] - getnum(rb[lab])
+      setnum(rb[lab], newvals[lab])                 # ROB block: set banked value
+      setnum(cm[lab], getnum(cm[lab]) + delta)      # enclosing Core summary: += delta
+      sums[lab] += delta
+
+  def add_block(header, window):
+    h = next((i for i, l in enumerate(lines) if l.strip().startswith(header)), None)
+    if h is None:
+      return None
+    for lab, j in find_metrics(h, window, M6).items():
+      setnum(j, getnum(j) + sums[lab])
+    return h
+  add_block('Total Cores:', 10)
+  proc = add_block('Processor:', 9)
+  if proc is not None:                              # keep Total Leakage / Peak Power consistent
+    pm = find_metrics(proc, 9, ['Total Leakage', 'Peak Power', 'Peak Dynamic',
+                                'Subthreshold Leakage', 'Gate Leakage'])
+    if {'Total Leakage', 'Subthreshold Leakage', 'Gate Leakage'} <= set(pm):
+      tl = getnum(pm['Subthreshold Leakage']) + getnum(pm['Gate Leakage'])
+      setnum(pm['Total Leakage'], tl)
+      if {'Peak Power', 'Peak Dynamic'} <= set(pm):
+        setnum(pm['Peak Power'], getnum(pm['Peak Dynamic']) + tl)
+
+  open(power_txt, 'w').write('\n'.join(lines))
+  sys.stderr.write('[mcpat.py] banked-ROB correction applied: %d cores, ROB=%d entries, '
+                   '%d banks, %.4f mm^2/core ROB%s\n'
+                   % (ncores, entries, bm['nbanks'], area,
+                      '' if brm.meets_timing(entries, freq_ghz)
+                      else ' (WARNING: per-bank latency exceeds cycle budget at %.2f GHz)' % freq_ghz))
+
+
 def main(jobid, resultsdir, outputfile, powertype = 'dynamic', config = None, no_graph = False, partial = None, print_stack = True, return_data = False):
   tempfile = outputfile + '.xml'
 
@@ -138,6 +246,14 @@ def main(jobid, resultsdir, outputfile, powertype = 'dynamic', config = None, no
 
   # Run McPAT
   mcpat_run(tempfile, outputfile + '.txt')
+
+  # Banked-ROB correction (default ON): replace McPAT's placeholder ROB with a
+  # CACTI-7 banked ROB and re-total, so the produced power.txt is corrected.
+  if not os.environ.get('MCPAT_NO_BANKED_ROB'):
+    try:
+      apply_banked_rob_correction(outputfile + '.txt', results['results'], results['config'])
+    except Exception as e:
+      sys.stderr.write('[mcpat.py] banked-ROB correction skipped: %s\n' % e)
 
   # Parse output
   power_txt = open(outputfile + '.txt')
@@ -451,6 +567,15 @@ def edit_XML(statsobj, stats, cfg):
       peak_issue_width = int(int(sniper_config.get_config(cfg, 'perf_model/core/interval_timer/dispatch_width', core)) * 1.5)
       ALU_per_core = peak_issue_width
       window_size = int(sniper_config.get_config(cfg, "perf_model/core/interval_timer/window_size", core))
+      # Banked-ROB power flow (default ON): shrink the ROB *as seen by McPAT only*
+      # to its floor so McPAT does not model a bloated/latency-pushed monolithic
+      # ROB and does not inflate the clock/wire network. The simulation already ran
+      # with the real window_size (timing/IPC unaffected); the real ROB area/power
+      # is added back from the CACTI banked model by apply_banked_rob_correction().
+      # window_size feeds ONLY ROB_size in the McPAT XML. MCPAT_ROB_SIZE overrides
+      # the floor; MCPAT_NO_BANKED_ROB=1 disables the whole flow.
+      if not os.environ.get('MCPAT_NO_BANKED_ROB') and sniper_config.get_config(cfg, "perf_model/core/type", core) == 'rob':
+        window_size = int(os.environ.get('MCPAT_ROB_SIZE', MCPAT_ROB_FLOOR))
       if sniper_config.get_config(cfg, "perf_model/core/type", core) == 'rob' and sniper_config.get_config_bool(cfg, "perf_model/core/rob_timer/in_order", core):
         machineType = 1 # in-order
       else:
