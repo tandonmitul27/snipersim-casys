@@ -34,6 +34,13 @@ RobTimer::RobTimer(
       , commitWidth(Sim()->getCfg()->getIntArray("perf_model/core/rob_timer/commit_width", core->getId()))
       , windowSize(window_size) // windowSize = ROB length = 96 for Core2
       , rsEntries(Sim()->getCfg()->getIntArray("perf_model/core/rob_timer/rs_entries", core->getId()))
+      , m_model_phys_regs(Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/model_phys_regs", false))
+      , m_int_rename_regs(Sim()->getCfg()->hasKey("perf_model/core/rob_timer/phys_registers_int")
+            ? std::max((SInt64)1, (SInt64)(Sim()->getCfg()->getIntArray("perf_model/core/rob_timer/phys_registers_int", core->getId()) - 16))
+            : 1000000)
+      , m_fp_rename_regs(Sim()->getCfg()->hasKey("perf_model/core/rob_timer/phys_registers_fp")
+            ? std::max((SInt64)1, (SInt64)(Sim()->getCfg()->getIntArray("perf_model/core/rob_timer/phys_registers_fp", core->getId()) - 32))
+            : 1000000)
       , misprediction_penalty(misprediction_penalty)
       , m_store_to_load_forwarding(Sim()->getCfg()->getBoolArray("perf_model/core/rob_timer/store_to_load_forwarding", core->getId()))
       , m_no_address_disambiguation(!Sim()->getCfg()->getBoolArray("perf_model/core/rob_timer/address_disambiguation", core->getId()))
@@ -42,6 +49,8 @@ RobTimer::RobTimer(
       , rob(window_size + 255)
       , m_num_in_rob(0)
       , m_rs_entries_used(0)
+      , m_int_regs_used(0)
+      , m_fp_regs_used(0)
       , m_rob_contention(
          Sim()->getCfg()->getBoolArray("perf_model/core/rob_timer/issue_contention", core->getId())
          ? core_model->createRobContentionModel(core)
@@ -99,6 +108,8 @@ RobTimer::RobTimer(
    registerStatsMetric("rob_timer", core->getId(), "cpiBranchPredictor", &m_cpiBranchPredictor);
    registerStatsMetric("rob_timer", core->getId(), "cpiSerialization", &m_cpiSerialization);
    registerStatsMetric("rob_timer", core->getId(), "cpiRSFull", &m_cpiRSFull);
+   m_cpiRFFull = SubsecondTime::Zero();
+   registerStatsMetric("rob_timer", core->getId(), "cpiRegisterFileFull", &m_cpiRFFull);
 
    m_cpiInstructionCache.resize(HitWhere::NUM_HITWHERES, SubsecondTime::Zero());
    for (int h = HitWhere::WHERE_FIRST ; h < HitWhere::NUM_HITWHERES ; h++)
@@ -447,6 +458,18 @@ SubsecondTime* RobTimer::findCpiComponent()
    return NULL;
 }
 
+bool RobTimer::rfAllocates(DynamicMicroOp &uop, bool &isFp) const
+{
+   const MicroOp *m = uop.getMicroOp();
+   if (m->getDestinationRegistersLength() == 0)
+      return false;   // stores, branches, etc. allocate no destination register
+   MicroOp::uop_subtype_t st = m->getSubtype();
+   isFp = (st == MicroOp::UOP_SUBTYPE_FP_ADDSUB
+        || st == MicroOp::UOP_SUBTYPE_FP_MULDIV
+        || (m->isLoad() && m->isFpLoadStore()));
+   return true;
+}
+
 SubsecondTime RobTimer::doDispatch(SubsecondTime **cpiComponent)
 {
    SubsecondTime next_event = SubsecondTime::MaxTime();
@@ -503,9 +526,21 @@ SubsecondTime RobTimer::doDispatch(SubsecondTime **cpiComponent)
             break;
          }
 
+         // Physical register-file (rename) capacity: stall dispatch if the destination
+         // register class has no free physical register. Allocated here, freed at commit.
+         bool rf_isFp = false;
+         bool rf_alloc = m_model_phys_regs && rfAllocates(uop, rf_isFp);
+         if (rf_alloc && (rf_isFp ? (m_fp_regs_used >= m_fp_rename_regs)
+                                  : (m_int_regs_used >= m_int_rename_regs)))
+         {
+            cpiFrontEnd = &m_cpiRFFull;
+            break;
+         }
+
          entry->dispatched = now;
          ++m_num_in_rob;
          ++m_rs_entries_used;
+         if (rf_alloc) { if (rf_isFp) ++m_fp_regs_used; else ++m_int_regs_used; }
 
          uops_dispatched++;
          if (uop.isLast())
@@ -864,6 +899,17 @@ SubsecondTime RobTimer::doCommit(uint64_t& instructionsExecuted)
 
       if (entry->uop->isLast())
          instructionsExecuted++;
+
+      // Free the destination physical register on commit (allocated at dispatch)
+      if (m_model_phys_regs)
+      {
+         bool isFp = false;
+         if (rfAllocates(*entry->uop, isFp))
+         {
+            if (isFp) { if (m_fp_regs_used) --m_fp_regs_used; }
+            else      { if (m_int_regs_used) --m_int_regs_used; }
+         }
+      }
 
       entry->free();
       rob.pop();

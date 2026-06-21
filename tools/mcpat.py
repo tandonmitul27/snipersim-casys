@@ -150,6 +150,10 @@ def apply_banked_rob_correction(power_txt, results, cfg):
   except Exception:
     commit = dispatch                                          # retire reads
   freq_ghz = float(sniper_config.get_config(cfg, 'perf_model/core/frequency', core0))
+  # Same supply McPAT uses for the core (power/vdd; 0/absent => ITRS default, which
+  # for 22 nm == the table's VREF, so banked_rob applies no scaling). Keeps the ROB
+  # voltage-consistent with the rest of the model when power/vdd is swept.
+  vdd = float(sniper_config.get_config_default(cfg, 'power/vdd', 0, core0))
 
   uops = results.get('rob_timer.uops_total')
   if uops is None:
@@ -163,7 +167,7 @@ def apply_banked_rob_correction(power_txt, results, cfg):
   if time_ns <= 0:
     return
 
-  bm   = brm.banked_rob(entries, rd_ports=commit, wr_ports=peak_issue)
+  bm   = brm.banked_rob(entries, rd_ports=commit, wr_ports=peak_issue, vdd=vdd)
   area = bm['area_mm2']
   leak = bm['leak_W']
   peak_dyn = freq_ghz * (commit * bm['read_nJ'] + peak_issue * bm['write_nJ'])  # nJ*GHz == W
@@ -232,6 +236,254 @@ def apply_banked_rob_correction(power_txt, results, cfg):
                       else ' (WARNING: per-bank latency exceeds cycle budget at %.2f GHz)' % freq_ghz))
 
 
+def apply_phys_rf_correction(power_txt, results, cfg):
+  """Replace McPAT's architectural Register Files block with a CACTI-7 *physical*
+  register file sized from rob_timer/phys_registers_int|fp, in place, and re-total
+  the enclosing Core / Total Cores / Processor blocks. McPAT (RS-based,
+  instruction_window_scheme=1) ignores phy_Regs, so without this the RF is inert to
+  size; here phys_registers becomes a real area/power axis. Int + FP RF leaf blocks
+  and their Register Files parent are overwritten; the delta is pushed to the Core
+  summary and up (intermediate Execution Unit summary is left stale, same convention
+  as the banked-ROB correction). No-op unless the core model is 'rob'. See
+  phys_rf_model.py. Disable with MCPAT_NO_RF_MODEL=1."""
+  import phys_rf_model as prf
+  core0 = 0
+  if sniper_config.get_config(cfg, 'perf_model/core/type', core0) != 'rob':
+    return
+  int_entries = int(sniper_config.get_config_default(cfg, 'perf_model/core/rob_timer/phys_registers_int', 0, core0))
+  fp_entries  = int(sniper_config.get_config_default(cfg, 'perf_model/core/rob_timer/phys_registers_fp', 0, core0))
+  if int_entries <= 0 or fp_entries <= 0:
+    return
+  fp_bytes = int(sniper_config.get_config_default(cfg, 'perf_model/core/rob_timer/phys_registers_fp_bytes', 64, core0))
+  freq_ghz = float(sniper_config.get_config(cfg, 'perf_model/core/frequency', core0))
+  vdd      = float(sniper_config.get_config_default(cfg, 'power/vdd', 0, core0))
+  # RF ports from config, mirroring the ROB's port derivation (write = peak issue width
+  # = ceil(dispatch*1.5), read = 2 source operands per issued uop). The integer PRF sees
+  # the full int issue width; the vector PRF feeds only the FP/vector pipes (fewer ports),
+  # so over-porting it (which makes peak 512-bit-read power explode) is avoided.
+  dispatch   = int(sniper_config.get_config(cfg, 'perf_model/core/interval_timer/dispatch_width', core0))
+  peak_issue = int(math.ceil(dispatch * 1.5))
+  fp_pipes   = int(sniper_config.get_config_default(cfg, 'perf_model/core/rob_timer/phys_registers_fp_pipes', 2, core0))
+  int_rd, int_wr = 2 * dispatch, peak_issue
+  vec_rd, vec_wr = 2 * fp_pipes, fp_pipes
+
+  # CACTI-7 banked, port/width-scaled int (8 B) and vector (fp_bytes) PRFs
+  im = prf.int_rf(int_entries, rd_ports=int_rd, wr_ports=int_wr, vdd=vdd)
+  fm = prf.vec_rf(fp_entries, fp_bytes=fp_bytes, rd_ports=vec_rd, wr_ports=vec_wr, vdd=vdd)
+  isub, isubpg, igate = im['leak_W'], im['leak_W'] * 0.47, im['gate_W']
+  fsub, fsubpg, fgate = fm['leak_W'], fm['leak_W'] * 0.47, fm['gate_W']
+  ipeak = freq_ghz * (im['rd_ports'] * im['read_nJ'] + im['wr_ports'] * im['write_nJ'])   # nJ*GHz == W
+  fpeak = freq_ghz * (fm['rd_ports'] * fm['read_nJ'] + fm['wr_ports'] * fm['write_nJ'])
+
+  def aslist(v):
+    if v is None: return None
+    return v if isinstance(v, (list, tuple)) else [v]
+  uops = aslist(results.get('rob_timer.uops_total'))
+  if uops is None:
+    return
+  fp_add = aslist(results.get('rob_timer.uop_fp_addsub')) or [0] * len(uops)
+  fp_mul = aslist(results.get('rob_timer.uop_fp_muldiv')) or [0] * len(uops)
+  time_fs = results.get('global.time') or results.get('barrier.global_time')
+  if isinstance(time_fs, (list, tuple)):
+    time_fs = max(time_fs)
+  time_ns = float(time_fs) / 1e6
+  if time_ns <= 0:
+    return
+
+  lines = open(power_txt).read().split('\n')
+  numre = re.compile(r'(=\s*)(-?[0-9.]+(?:[eE][+-]?[0-9]+)?)')
+  def getnum(i):
+    return float(numre.search(lines[i]).group(2))
+  def setnum(i, v):
+    lines[i] = numre.sub(lambda m: '%s%.6g' % (m.group(1), v), lines[i], count=1)
+  def find_metrics(start, window, labels):
+    out = {}
+    for j in range(start, min(start + window, len(lines))):
+      s = lines[j].strip()
+      for lab in labels:
+        if lab not in out and s.startswith(lab + ' ='):
+          out[lab] = j
+    return out
+
+  M6 = ['Area', 'Peak Dynamic', 'Subthreshold Leakage',
+        'Subthreshold Leakage with power gating', 'Gate Leakage', 'Runtime Dynamic']
+  rf_hdr   = [i for i, l in enumerate(lines) if l.strip() == 'Register Files:']
+  irf_hdr  = [i for i, l in enumerate(lines) if l.strip() == 'Integer RF:']
+  frf_hdr  = [i for i, l in enumerate(lines) if l.strip() == 'Floating Point RF:']
+  core_hdr = [i for i, l in enumerate(lines) if l.strip() == 'Core:']
+  ncores = min(len(rf_hdr), len(irf_hdr), len(frf_hdr), len(core_hdr), len(uops))
+  if ncores == 0:
+    return
+
+  sums = dict((k, 0.0) for k in M6)
+  for i in range(ncores):
+    nf = float(uops[i]); fpu = float(fp_add[i]) + float(fp_mul[i]); iu = max(0.0, nf - fpu)
+    irtd = (2*iu * im['read_nJ'] + iu * im['write_nJ']) / time_ns        # W
+    frtd = (2*fpu * fm['read_nJ'] + fpu * fm['write_nJ']) / time_ns
+    ivals = {'Area': im['area_mm2'], 'Peak Dynamic': ipeak, 'Subthreshold Leakage': isub,
+             'Subthreshold Leakage with power gating': isubpg, 'Gate Leakage': igate, 'Runtime Dynamic': irtd}
+    fvals = {'Area': fm['area_mm2'], 'Peak Dynamic': fpeak, 'Subthreshold Leakage': fsub,
+             'Subthreshold Leakage with power gating': fsubpg, 'Gate Leakage': fgate, 'Runtime Dynamic': frtd}
+    rfvals = dict((lab, ivals[lab] + fvals[lab]) for lab in M6)
+    im_m = find_metrics(irf_hdr[i], 8, M6)
+    fm_m = find_metrics(frf_hdr[i], 8, M6)
+    rf_m = find_metrics(rf_hdr[i], 8, M6)
+    cm   = find_metrics(core_hdr[i], 8, M6)
+    for lab in M6:
+      delta = rfvals[lab] - getnum(rf_m[lab])
+      setnum(im_m[lab], ivals[lab])                 # Integer RF leaf
+      setnum(fm_m[lab], fvals[lab])                 # Floating Point RF leaf
+      setnum(rf_m[lab], rfvals[lab])                # Register Files parent
+      setnum(cm[lab], getnum(cm[lab]) + delta)      # enclosing Core summary += delta
+      sums[lab] += delta
+
+  def add_block(header, window):
+    h = next((i for i, l in enumerate(lines) if l.strip().startswith(header)), None)
+    if h is None:
+      return None
+    for lab, j in find_metrics(h, window, M6).items():
+      setnum(j, getnum(j) + sums[lab])
+    return h
+  add_block('Total Cores:', 10)
+  proc = add_block('Processor:', 9)
+  if proc is not None:
+    pm = find_metrics(proc, 9, ['Total Leakage', 'Peak Power', 'Peak Dynamic',
+                                'Subthreshold Leakage', 'Gate Leakage'])
+    if {'Total Leakage', 'Subthreshold Leakage', 'Gate Leakage'} <= set(pm):
+      tl = getnum(pm['Subthreshold Leakage']) + getnum(pm['Gate Leakage'])
+      setnum(pm['Total Leakage'], tl)
+      if {'Peak Power', 'Peak Dynamic'} <= set(pm):
+        setnum(pm['Peak Power'], getnum(pm['Peak Dynamic']) + tl)
+
+  open(power_txt, 'w').write('\n'.join(lines))
+  sys.stderr.write('[mcpat.py] phys-RF (CACTI-7 banked) correction applied: %d cores, '
+                   'IRF=%d/8B/%dR%dW + FRF=%d/%dB/%dR%dW, %d banks, %.4f mm^2/core RF\n'
+                   % (ncores, int_entries, int_rd, int_wr, fp_entries, fp_bytes, vec_rd, vec_wr,
+                      im['nbanks'] + fm['nbanks'], im['area_mm2'] + fm['area_mm2']))
+
+
+def apply_cam_corrections(power_txt, results, cfg):
+  """Replace McPAT's data-capture Instruction Window (RS), LoadQ and StoreQ blocks with
+  CACTI-7 CAM+RAM models sized from rs_entries / outstanding_loads / outstanding_stores,
+  in place, and re-total Core / Total Cores / Processor. Modern x86 is PRF-based (the RS
+  holds tags, not operands), so these are much smaller than McPAT's operand-storing
+  instruction window. No-op unless the core model is 'rob'. See cam_model.py. Disable
+  with MCPAT_NO_CAM_MODEL=1."""
+  import cam_model as cm
+  core0 = 0
+  if sniper_config.get_config(cfg, 'perf_model/core/type', core0) != 'rob':
+    return
+  rs_entries = int(sniper_config.get_config_default(cfg, 'perf_model/core/rob_timer/rs_entries', 0, core0))
+  lq_entries = int(sniper_config.get_config_default(cfg, 'perf_model/core/rob_timer/outstanding_loads', 0, core0))
+  sq_entries = int(sniper_config.get_config_default(cfg, 'perf_model/core/rob_timer/outstanding_stores', 0, core0))
+  if rs_entries <= 0 or lq_entries <= 0 or sq_entries <= 0:
+    return
+  dispatch   = int(sniper_config.get_config(cfg, 'perf_model/core/interval_timer/dispatch_width', core0))
+  peak_issue = int(math.ceil(dispatch * 1.5))
+  freq_ghz   = float(sniper_config.get_config(cfg, 'perf_model/core/frequency', core0))
+  vdd        = float(sniper_config.get_config_default(cfg, 'power/vdd', 0, core0))
+  phys_total = int(sniper_config.get_config_default(cfg, 'perf_model/core/rob_timer/phys_registers_int', 256, core0)) \
+             + int(sniper_config.get_config_default(cfg, 'perf_model/core/rob_timer/phys_registers_fp', 256, core0))
+  fp_bytes   = int(sniper_config.get_config_default(cfg, 'perf_model/core/rob_timer/phys_registers_fp_bytes', 64, core0))
+  LOAD_AGU, STORE_AGU = 3, 2   # Golden/Raptor Cove address-generation ports
+
+  # RS tag width derived from the physical-register count; LQ searched by stores / SQ by
+  # loads; SQ holds store DATA at the vector store width (fp_bytes).
+  rsm = cm.rs(rs_entries, num_phys_regs=phys_total, search_ports=peak_issue, issue=dispatch, vdd=vdd)
+  lqm = cm.lq(lq_entries, search_ports=STORE_AGU, ports=LOAD_AGU, vdd=vdd)
+  sqm = cm.sq(sq_entries, search_ports=LOAD_AGU, ports=STORE_AGU, data_bytes=fp_bytes, vdd=vdd)
+  def peak(m, sp, rwp):
+    return freq_ghz * (sp * m['search_nJ'] + rwp * m['read_nJ'] + rwp * m['write_nJ'])   # nJ*GHz == W
+  rs_peak = peak(rsm, peak_issue, dispatch)
+  lq_peak = peak(lqm, STORE_AGU, LOAD_AGU)
+  sq_peak = peak(sqm, LOAD_AGU, STORE_AGU)
+
+  def aslist(v):
+    if v is None: return None
+    return v if isinstance(v, (list, tuple)) else [v]
+  uops = aslist(results.get('rob_timer.uops_total'))
+  if uops is None:
+    return
+  loads  = aslist(results.get('rob_timer.uop_load'))  or [0] * len(uops)
+  stores = aslist(results.get('rob_timer.uop_store')) or [0] * len(uops)
+  time_fs = results.get('global.time') or results.get('barrier.global_time')
+  if isinstance(time_fs, (list, tuple)):
+    time_fs = max(time_fs)
+  time_ns = float(time_fs) / 1e6
+  if time_ns <= 0:
+    return
+
+  lines = open(power_txt).read().split('\n')
+  numre = re.compile(r'(=\s*)(-?[0-9.]+(?:[eE][+-]?[0-9]+)?)')
+  def getnum(i):
+    return float(numre.search(lines[i]).group(2))
+  def setnum(i, v):
+    lines[i] = numre.sub(lambda m: '%s%.6g' % (m.group(1), v), lines[i], count=1)
+  def find_metrics(start, window, labels):
+    out = {}
+    for j in range(start, min(start + window, len(lines))):
+      s = lines[j].strip()
+      for lab in labels:
+        if lab not in out and s.startswith(lab + ' ='):
+          out[lab] = j
+    return out
+
+  M6 = ['Area', 'Peak Dynamic', 'Subthreshold Leakage',
+        'Subthreshold Leakage with power gating', 'Gate Leakage', 'Runtime Dynamic']
+  iw_hdr   = [i for i, l in enumerate(lines) if l.strip() == 'Instruction Window:']
+  lq_hdr   = [i for i, l in enumerate(lines) if l.strip() == 'LoadQ:']
+  sq_hdr   = [i for i, l in enumerate(lines) if l.strip() == 'StoreQ:']
+  core_hdr = [i for i, l in enumerate(lines) if l.strip() == 'Core:']
+  ncores = min(len(iw_hdr), len(lq_hdr), len(sq_hdr), len(core_hdr), len(uops))
+  if ncores == 0:
+    return
+
+  def vals(m, peak_w, rtd):
+    return {'Area': m['area_mm2'], 'Peak Dynamic': peak_w, 'Subthreshold Leakage': m['leak_W'],
+            'Subthreshold Leakage with power gating': m['leak_W'] * 0.47, 'Gate Leakage': m['gate_W'],
+            'Runtime Dynamic': rtd}
+
+  sums = dict((k, 0.0) for k in M6)
+  for i in range(ncores):
+    rs_rtd = uops[i]   * (rsm['search_nJ'] + rsm['read_nJ'] + rsm['write_nJ']) / time_ns
+    lq_rtd = loads[i]  * (lqm['search_nJ'] + lqm['read_nJ'] + lqm['write_nJ']) / time_ns
+    sq_rtd = stores[i] * (sqm['search_nJ'] + sqm['read_nJ'] + sqm['write_nJ']) / time_ns
+    cm_core = find_metrics(core_hdr[i], 8, M6)
+    for hdr, newv in [(iw_hdr[i], vals(rsm, rs_peak, rs_rtd)),
+                      (lq_hdr[i], vals(lqm, lq_peak, lq_rtd)),
+                      (sq_hdr[i], vals(sqm, sq_peak, sq_rtd))]:
+      bm = find_metrics(hdr, 8, M6)
+      for lab in M6:
+        delta = newv[lab] - getnum(bm[lab])
+        setnum(bm[lab], newv[lab])                  # RS/LQ/SQ leaf block
+        setnum(cm_core[lab], getnum(cm_core[lab]) + delta)   # Core summary += delta
+        sums[lab] += delta
+
+  def add_block(header, window):
+    h = next((i for i, l in enumerate(lines) if l.strip().startswith(header)), None)
+    if h is None:
+      return None
+    for lab, j in find_metrics(h, window, M6).items():
+      setnum(j, getnum(j) + sums[lab])
+    return h
+  add_block('Total Cores:', 10)
+  proc = add_block('Processor:', 9)
+  if proc is not None:
+    pm = find_metrics(proc, 9, ['Total Leakage', 'Peak Power', 'Peak Dynamic',
+                                'Subthreshold Leakage', 'Gate Leakage'])
+    if {'Total Leakage', 'Subthreshold Leakage', 'Gate Leakage'} <= set(pm):
+      tl = getnum(pm['Subthreshold Leakage']) + getnum(pm['Gate Leakage'])
+      setnum(pm['Total Leakage'], tl)
+      if {'Peak Power', 'Peak Dynamic'} <= set(pm):
+        setnum(pm['Peak Power'], getnum(pm['Peak Dynamic']) + tl)
+
+  open(power_txt, 'w').write('\n'.join(lines))
+  sys.stderr.write('[mcpat.py] RS/LSQ (CACTI-7 CAM) correction applied: %d cores, '
+                   'RS=%d (%.4f mm^2) + LQ=%d + SQ=%d, %.4f mm^2/core total\n'
+                   % (ncores, rs_entries, rsm['area_mm2'], lq_entries, sq_entries,
+                      rsm['area_mm2'] + lqm['area_mm2'] + sqm['area_mm2']))
+
+
 def main(jobid, resultsdir, outputfile, powertype = 'dynamic', config = None, no_graph = False, partial = None, print_stack = True, return_data = False):
   tempfile = outputfile + '.xml'
 
@@ -254,6 +506,24 @@ def main(jobid, resultsdir, outputfile, powertype = 'dynamic', config = None, no
       apply_banked_rob_correction(outputfile + '.txt', results['results'], results['config'])
     except Exception as e:
       sys.stderr.write('[mcpat.py] banked-ROB correction skipped: %s\n' % e)
+
+  # Physical register file correction (default ON): McPAT (RS-based) ignores
+  # phy_Regs, so rebuild the Register Files block as a CACTI-7 physical RF sized
+  # from rob_timer/phys_registers_int|fp, making RF a real area/power axis.
+  if not os.environ.get('MCPAT_NO_RF_MODEL'):
+    try:
+      apply_phys_rf_correction(outputfile + '.txt', results['results'], results['config'])
+    except Exception as e:
+      sys.stderr.write('[mcpat.py] phys-RF correction skipped: %s\n' % e)
+
+  # RS / LSQ correction (default ON): replace McPAT's data-capture Instruction Window and
+  # Load/Store queues with CACTI-7 CAM+RAM models sized from rs_entries / outstanding_loads
+  # / outstanding_stores, so RS/LSQ power matches the ROB/RF CACTI basis.
+  if not os.environ.get('MCPAT_NO_CAM_MODEL'):
+    try:
+      apply_cam_corrections(outputfile + '.txt', results['results'], results['config'])
+    except Exception as e:
+      sys.stderr.write('[mcpat.py] RS/LSQ correction skipped: %s\n' % e)
 
   # Parse output
   power_txt = open(outputfile + '.txt')
@@ -567,6 +837,16 @@ def edit_XML(statsobj, stats, cfg):
       peak_issue_width = int(int(sniper_config.get_config(cfg, 'perf_model/core/interval_timer/dispatch_width', core)) * 1.5)
       ALU_per_core = peak_issue_width
       window_size = int(sniper_config.get_config(cfg, "perf_model/core/interval_timer/window_size", core))
+      # OoO structure sizes wired to McPAT (power/area only -- these do NOT affect
+      # timing; the simulation already ran with the rob_timer values). Fall back to
+      # McPAT's reference defaults so non-rob cores / configs omitting the keys are
+      # unchanged. RF (phys_registers_*) has no Sniper timing knob at all, so it is a
+      # power-only axis driven entirely from config / -g overrides.
+      rs_entries        = int(sniper_config.get_config_default(cfg, 'perf_model/core/rob_timer/rs_entries', 36, core))
+      load_buffer_size  = int(sniper_config.get_config_default(cfg, 'perf_model/core/rob_timer/outstanding_loads', 48, core))
+      store_buffer_size = int(sniper_config.get_config_default(cfg, 'perf_model/core/rob_timer/outstanding_stores', 96, core))
+      phys_regs_int     = int(sniper_config.get_config_default(cfg, 'perf_model/core/rob_timer/phys_registers_int', 256, core))
+      phys_regs_fp      = int(sniper_config.get_config_default(cfg, 'perf_model/core/rob_timer/phys_registers_fp', 256, core))
       # Banked-ROB power flow (default ON): shrink the ROB *as seen by McPAT only*
       # to its floor so McPAT does not model a bloated/latency-pushed monolithic
       # ROB and does not inflate the clock/wire network. The simulation already ran
@@ -624,6 +904,16 @@ def edit_XML(statsobj, stats, cfg):
             template[i][0] = template[i][0] % ALU_per_core
           elif template[i][1][0]=="window_size":
             template[i][0] = template[i][0] % window_size
+          elif template[i][1][0]=="rs_entries":
+            template[i][0] = template[i][0] % rs_entries
+          elif template[i][1][0]=="load_buffer_size":
+            template[i][0] = template[i][0] % load_buffer_size
+          elif template[i][1][0]=="store_buffer_size":
+            template[i][0] = template[i][0] % store_buffer_size
+          elif template[i][1][0]=="phys_regs_int":
+            template[i][0] = template[i][0] % phys_regs_int
+          elif template[i][1][0]=="phys_regs_fp":
+            template[i][0] = template[i][0] % phys_regs_fp
           elif template[i][1][0]=="machineType":
             template[i][0] = template[i][0] % machineType
           elif template[i][1][0]=="L2_clock":
@@ -1010,7 +1300,7 @@ def readTemplate(ncores, num_l2s, private_l2s, num_l3s, technology_node):
     template.append(["\t\t\t<param name=\"decoded_stream_buffer_size\" value=\"16\"/>",""])
     template.append(["\t\t\t<param name=\"instruction_window_scheme\" value=\"1\"/><!-- 0 PHYREG based, 1 RSBASED-->",""])
     template.append(["\t\t\t<!-- McPAT support 2 types of OoO cores, RS based and physical reg based-->",""])
-    template.append(["\t\t\t<param name=\"instruction_window_size\" value=\"36\"/>",""])  #
+    template.append(["\t\t\t<param name=\"instruction_window_size\" value=\"%d\"/>",["rs_entries","cfg",iCount]])  # wired to rob_timer/rs_entries
     template.append(["\t\t\t<param name=\"fp_instruction_window_size\" value=\"0\"/>",""])       #
     template.append(["\t\t\t<!-- the instruction issue Q as in Alpha 21264; The RS as in Intel P6 -->",""])
     template.append(["\t\t\t<param name=\"ROB_size\" value=\"%d\"/>",["window_size","cfg",iCount]])
@@ -1020,8 +1310,8 @@ def readTemplate(ncores, num_l2s, private_l2s, num_l3s, technology_node):
     template.append(["\t\t\t<param name=\"archi_Regs_FRF_size\" value=\"32\"/>",""])
     template.append(["\t\t\t<!--  if OoO processor, phy_reg number is needed for renaming logic, ",""])
     template.append(["\t\t\trenaming logic is for both integer and floating point insts.  -->",""])
-    template.append(["\t\t\t<param name=\"phy_Regs_IRF_size\" value=\"256\"/>",""])               #numbers by default
-    template.append(["\t\t\t<param name=\"phy_Regs_FRF_size\" value=\"256\"/>",""])               #numbers by default
+    template.append(["\t\t\t<param name=\"phy_Regs_IRF_size\" value=\"%d\"/>",["phys_regs_int","cfg",iCount]])               # wired to rob_timer/phys_registers_int
+    template.append(["\t\t\t<param name=\"phy_Regs_FRF_size\" value=\"%d\"/>",["phys_regs_fp","cfg",iCount]])               # wired to rob_timer/phys_registers_fp
     template.append(["\t\t\t<!-- rename logic -->",""])
     template.append(["\t\t\t<param name=\"rename_scheme\" value=\"0\"/>",""])             #0 originally
     template.append(["\t\t\t<!-- can be RAM based(0) or CAM based(1) rename scheme",""])
@@ -1035,9 +1325,9 @@ def readTemplate(ncores, num_l2s, private_l2s, num_l3s, technology_node):
     template.append(["\t\t\t<!-- In OoO cores, loads and stores can be issued whether inorder(Pentium Pro) or (OoO)out-of-order(Alpha),",""])
     template.append(["\t\t\tThey will always try to exeute out-of-order though. -->",""])
     template.append(["\t\t\t<param name=\"LSU_order\" value=\"inorder\"/>",""])
-    template.append(["\t\t\t<param name=\"store_buffer_size\" value=\"96\"/>",""])                #
+    template.append(["\t\t\t<param name=\"store_buffer_size\" value=\"%d\"/>",["store_buffer_size","cfg",iCount]])                # wired to rob_timer/outstanding_stores
     template.append(["\t\t\t<!-- By default, in-order cores do not have load buffers -->",""])
-    template.append(["\t\t\t<param name=\"load_buffer_size\" value=\"48\"/>",""])
+    template.append(["\t\t\t<param name=\"load_buffer_size\" value=\"%d\"/>",["load_buffer_size","cfg",iCount]])                # wired to rob_timer/outstanding_loads
     template.append(["\t\t\t<!-- number of ports refer to sustainable concurrent memory accesses -->",""])
     template.append(["\t\t\t<param name=\"memory_ports\" value=\"1\"/>",""])      #Would this be 1 or 2
     template.append(["\t\t\t<!-- max_allowed_in_flight_memo_instructions determins the # of ports of load and store buffer",""])

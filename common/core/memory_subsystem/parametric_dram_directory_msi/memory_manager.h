@@ -51,6 +51,7 @@ namespace ParametricDramDirectoryMSI
          UInt32 m_cache_block_size;
          MemComponent::component_t m_last_level_cache;
          bool m_enabled;
+         bool m_dma_enabled;   // DMA/SPM tensor-movement engine (perf_model/dma/enabled)
 
          ShmemPerf m_dummy_shmem_perf;
 
@@ -103,6 +104,11 @@ namespace ParametricDramDirectoryMSI
 
          void enableModels();
          void disableModels();
+
+         // DMA/SPM engine: bulk-prefetch [addr, addr+size) into the LLC-side cache.
+         void dmaPrefetch(IntPtr addr, UInt64 size);
+         // Register [addr, addr+size) as managed data of a class (routed to the LLC-SPM).
+         void addManagedRange(IntPtr addr, UInt64 size, int klass);
 
          core_id_t getShmemRequester(const void* pkt_data)
          { return ((PrL1PrL2DramDirectoryMSI::ShmemMsg*) pkt_data)->getRequester(); }

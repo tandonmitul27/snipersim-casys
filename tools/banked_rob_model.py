@@ -19,6 +19,13 @@ Generality:
                  calibrated 8R/8W baseline by the port ratio (a documented
                  approximation -- regenerate the table with CACTI for large width
                  changes).
+  * supply voltage -> the table was characterised at VREF (the McPAT/CACTI ITRS
+                 22 nm nominal Vdd). When the config sets a different power/vdd,
+                 dynamic energy is scaled by (vdd/VREF)^2 (E = C*V^2) and leakage
+                 by (vdd/VREF) (P_leak ~= V*Ioff, linear first order), so the ROB
+                 tracks the same supply the rest of the McPAT model uses. Area and
+                 per-bank delay are left voltage-independent (delay-vs-voltage would
+                 need an alpha-power-law fit; not modelled).
 
 CACTI table: 4 banks x 2R+2W (= 8R+8W aggregate), 8 B/entry, 22 nm.
 reproduce: cacti -infile <cfg: -size entries*8, -UCA banks 4, -exclusive R/W ports 2>.
@@ -40,6 +47,9 @@ CALIB_BANKS = 4
 CALIB_RD_PORTS = 8   # aggregate read ports the table was generated with
 CALIB_WR_PORTS = 8   # aggregate write ports the table was generated with
 BANK_DEPTH_MAX = 256  # keep per-bank depth small enough to stay single-cycle
+VREF = 0.8           # supply (V) the table was characterised at = McPAT/CACTI ITRS
+                     # 22 nm nominal Vdd (verified: McPAT vdd=0 [ITRS default] gives
+                     # identical core power to vdd=0.8). Pass vdd to scale off this.
 
 
 def _interp(entries, field):
@@ -65,10 +75,11 @@ def nbanks_for(entries):
     return n
 
 
-def banked_rob(entries, rd_ports=CALIB_RD_PORTS, wr_ports=CALIB_WR_PORTS):
+def banked_rob(entries, rd_ports=CALIB_RD_PORTS, wr_ports=CALIB_WR_PORTS, vdd=VREF):
     """Per-core banked ROB metrics for `entries` entries and the given aggregate
-    read/write port counts. Returns area (mm^2), read/write energy (nJ/access),
-    leakage (W), per-bank cycle time (ns), and bank count."""
+    read/write port counts, at supply `vdd` (V; defaults to the table's VREF, i.e.
+    no scaling). Returns area (mm^2), read/write energy (nJ/access), leakage (W),
+    per-bank cycle time (ns), and bank count."""
     entries = max(1, int(entries))
     rd = _interp(entries, 'read_nJ')
     wr = _interp(entries, 'write_nJ')
@@ -81,6 +92,12 @@ def banked_rob(entries, rd_ports=CALIB_RD_PORTS, wr_ports=CALIB_WR_PORTS):
     port_ratio = (rd_ports + wr_ports) / float(CALIB_RD_PORTS + CALIB_WR_PORTS)
     area *= port_ratio
     leak *= port_ratio
+    # supply-voltage scaling off the characterisation voltage VREF: dynamic ~ V^2,
+    # leakage ~ V (vdd<=0 means "use the ITRS default", i.e. VREF -> no scaling).
+    v = float(vdd) if vdd and float(vdd) > 0 else VREF
+    rd   *= (v / VREF) ** 2
+    wr   *= (v / VREF) ** 2
+    leak *= (v / VREF)
     return dict(area_mm2=area, read_nJ=rd, write_nJ=wr, leak_W=leak,
                 cycle_ns=cyc, nbanks=nbanks_for(entries))
 

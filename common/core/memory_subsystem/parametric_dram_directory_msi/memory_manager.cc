@@ -373,6 +373,50 @@ MemoryManager::MemoryManager(Core* core,
 
    // Set up core topology information
    getCore()->getTopologyInfo()->setup(smt_cores, cache_parameters[m_last_level_cache].shared_cores);
+
+   // DMA/SPM tensor-movement engine
+   m_dma_enabled = Sim()->getCfg()->getBoolDefault("perf_model/dma/enabled", false);
+}
+
+void
+MemoryManager::dmaPrefetch(IntPtr addr, UInt64 size)
+{
+   // App-issued (SIM_CMD_DMA_PREFETCH) bulk prefetch of [addr, addr+size). The DMA
+   // engine fills the LLC-SPM DIRECTLY from DRAM -- L1/L2 are NOT involved (the engine
+   // sits between DRAM and the SPM, not on the core's load path). Lines are brought in
+   // via the LLC prefetch path (pinned in the SPM; DRAM bandwidth accounted). The core
+   // later reads them with an ordinary L1/L2 miss that hits the SPM.
+   if (!m_dma_enabled || size == 0)
+      return;
+   CacheCntlr *llc = m_cache_cntlrs[(MemComponent::component_t) m_last_level_cache];
+   if (!llc)
+      return;
+
+   // Specialized DMA channel: model one descriptor as a SEQUENTIAL bulk transfer. The lines
+   // arrive at the DRAM queue spaced by the bus time (block_bytes / BW), not all at the same
+   // instant -- so the DMA streams at bandwidth instead of slamming the queue with a burst.
+   SubsecondTime t0 = llc->getShmemPerfModel()->getElapsedTime(ShmemPerfModel::_USER_THREAD);
+   double bw_gbps = Sim()->getCfg()->getFloat("perf_model/dram/per_controller_bandwidth");
+   UInt64 bus_fs = (bw_gbps > 0.0)
+                   ? (UInt64)((double) m_cache_block_size / bw_gbps * 1.0e6)   // ns(=B/GBps) -> fs
+                   : 0;
+   SubsecondTime bus = SubsecondTime::FS() * bus_fs;
+
+   IntPtr start = addr - (addr % m_cache_block_size);
+   UInt64 k = 0;
+   for (IntPtr a = start; a < addr + (IntPtr)size; a += m_cache_block_size)
+   {
+      llc->dmaPrefetchLine(a, t0 + bus * k);
+      k++;
+   }
+}
+
+void
+MemoryManager::addManagedRange(IntPtr addr, UInt64 size, int klass)
+{
+   // App-issued (SIM_CMD_SPM_MAP_*): mark [addr, addr+size) as managed data of a class so
+   // the LLC-SPM holds it (demand misses fill the scratchpad) and tiers its residency.
+   SpmRegions::get().addRange(addr, size, klass);
 }
 
 MemoryManager::~MemoryManager()

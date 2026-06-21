@@ -11,6 +11,8 @@
 #include "stats.h"
 #include "timer.h"
 #include "thread.h"
+#include "core.h"
+#include "memory_manager_base.h"
 
 MagicServer::MagicServer()
       : m_performance_enabled(false)
@@ -94,6 +96,30 @@ UInt64 MagicServer::Magic_unlocked(thread_id_t thread_id, core_id_t core_id, UIn
       {
          MagicMarkerType args = { thread_id: thread_id, core_id: core_id, arg0: arg0, arg1: arg1, str: NULL };
          return Sim()->getHooksManager()->callHooks(HookType::HOOK_MAGIC_USER, (UInt64)&args, true /* expect return value */);
+      }
+      case SIM_CMD_DMA_PREFETCH:
+      {
+         // DMA/SPM tensor-movement engine: app requests bulk prefetch of
+         // [arg0, arg0+arg1) into the LLC. No-op unless modeled by the memory
+         // manager (gated by perf_model/dma/enabled).
+         static int _dma_dbg = 0;
+         if (_dma_dbg < 5) { fprintf(stderr, "[DMA] magic core=%d addr=0x%lx size=%lu\n", core_id, (unsigned long)arg0, (unsigned long)arg1); _dma_dbg++; }
+         Core *core = Sim()->getCoreManager()->getCoreFromID(core_id);
+         if (core && core->getMemoryManager())
+            core->getMemoryManager()->dmaPrefetch((IntPtr)arg0, (UInt64)arg1);
+         return 0;
+      }
+      case SIM_CMD_SPM_MAP_REGION:    // weight class (default)
+      case SIM_CMD_SPM_MAP_KV:        // KV-cache class
+      case SIM_CMD_SPM_MAP_ACT:       // activation class
+      {
+         // Runtime declares [arg0, arg0+arg1) as managed data of a class: the LLC-SPM
+         // holds it (demand misses fill the scratchpad) and tiers its residency by class.
+         int klass = (cmd == SIM_CMD_SPM_MAP_KV) ? 1 : (cmd == SIM_CMD_SPM_MAP_ACT) ? 2 : 0;
+         Core *core = Sim()->getCoreManager()->getCoreFromID(core_id);
+         if (core && core->getMemoryManager())
+            core->getMemoryManager()->addManagedRange((IntPtr)arg0, (UInt64)arg1, klass);
+         return 0;
       }
       case SIM_CMD_INSTRUMENT_MODE:
          return setInstrumentationMode(arg0);

@@ -49,6 +49,9 @@ private:
    const uint64_t commitWidth;
    const uint64_t windowSize;
    const uint64_t rsEntries;
+   const bool m_model_phys_regs;        // model physical-register-file (rename) capacity stalls
+   const uint64_t m_int_rename_regs;    // integer rename registers = phys_registers_int - arch (16)
+   const uint64_t m_fp_rename_regs;     // fp/vector rename registers = phys_registers_fp - arch (32)
    const uint64_t misprediction_penalty;
    const bool m_store_to_load_forwarding;
    const bool m_no_address_disambiguation;
@@ -60,6 +63,8 @@ private:
    Rob rob;
    uint64_t m_num_in_rob;
    uint64_t m_rs_entries_used;
+   uint64_t m_int_regs_used;            // integer physical registers in flight (alloc@dispatch, free@commit)
+   uint64_t m_fp_regs_used;             // fp/vector physical registers in flight
    RobContention *m_rob_contention;
 
    ComponentTime now;
@@ -124,6 +129,7 @@ private:
    SubsecondTime m_cpiBranchPredictor;
    SubsecondTime m_cpiSerialization;
    SubsecondTime m_cpiRSFull;
+   SubsecondTime m_cpiRFFull;           // dispatch stalls due to physical-register-file full
 
    std::vector<SubsecondTime> m_cpiInstructionCache;
    std::vector<SubsecondTime> m_cpiDataCache;
@@ -146,6 +152,10 @@ private:
    SubsecondTime doCommit(uint64_t& instructionsExecuted);
 
    void issueInstruction(uint64_t idx, SubsecondTime &next_event);
+
+   // Physical register-file free list: returns whether this uop allocates a destination
+   // physical register and, if so, sets isFp to its class (true = FP/vector, false = integer).
+   bool rfAllocates(DynamicMicroOp &uop, bool &isFp) const;
 
 public:
 

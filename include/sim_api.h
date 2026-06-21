@@ -26,6 +26,15 @@
 #define SIM_CMD_GET_L2_MISS_COUNT    1001
 //end
 
+// DMA/SPM tensor-movement engine: bulk async prefetch of [addr, addr+size) into LLC
+#define SIM_CMD_DMA_PREFETCH    19
+// Register [addr, addr+size) as managed data: LLC-SPM holds it, unmanaged data bypasses.
+// Class selects the residency tier:  REGION/WEIGHT = streamed weights, KV = KV cache,
+// ACT = activations (see SpmClass).
+#define SIM_CMD_SPM_MAP_REGION  20   // == weight class (default)
+#define SIM_CMD_SPM_MAP_KV      21
+#define SIM_CMD_SPM_MAP_ACT     22
+
 #define SIM_OPT_INSTRUMENT_DETAILED    0
 #define SIM_OPT_INSTRUMENT_WARMUP      1
 #define SIM_OPT_INSTRUMENT_FASTFORWARD 2

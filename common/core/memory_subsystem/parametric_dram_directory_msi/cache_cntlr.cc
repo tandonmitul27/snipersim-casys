@@ -396,6 +396,17 @@ LOG_ASSERT_ERROR(offset + data_length <= getCacheBlockSize(), "access until %u >
       updateCounters(mem_op_type, ca_address, cache_hit, getCacheState(cache_block_info), Prefetch::NONE);
    }
 
+   // Per-(level, class) demand residency profiling at L1 (SPM_PROFILE=1). The L2/L3 levels are
+   // recorded in processShmemReqFromPrevCache; L1 demand accesses come through the core-facing
+   // path instead, so record them here. Guarded to L1 components to avoid any double-counting.
+   if (count && SpmRegions::get().profilingEnabled()
+       && (m_mem_component == MemComponent::L1_DCACHE || m_mem_component == MemComponent::L1_ICACHE))
+   {
+      int spm_klass = SpmRegions::get().classOf(ca_address);
+      if (spm_klass >= 0)
+         SpmRegions::get().recordAccess(m_mem_component, spm_klass, cache_hit);
+   }
+
    if (cache_hit)
    {
 MYLOG("L1 hit");
@@ -628,15 +639,29 @@ CacheCntlr::updateHits(Core::mem_op_t mem_op_type, UInt64 hits)
 void
 CacheCntlr::copyDataFromNextLevel(Core::mem_op_t mem_op_type, IntPtr address, bool modeled, SubsecondTime t_now)
 {
+   // If the next level is a software-managed SPM, an ordinary demand miss bypasses it:
+   // the data came from DRAM and the line is not resident there. Synthesize the state
+   // and skip the read-back (data is functionally inert in this timing model).
+   bool next_absent = m_next_cache_cntlr->isScratchpadSwManaged()
+                      && (m_next_cache_cntlr->getCacheBlockInfo(address) == NULL);
+
    // TODO: what if it's already gone? someone else may invalitate it between the time it arrived an when we get here...
-   LOG_ASSERT_ERROR(m_next_cache_cntlr->operationPermissibleinCache(address, mem_op_type),
-      "Tried to read from next-level cache, but data is already gone");
+   if (!next_absent)
+      LOG_ASSERT_ERROR(m_next_cache_cntlr->operationPermissibleinCache(address, mem_op_type),
+         "Tried to read from next-level cache, but data is already gone");
 MYLOG("copyDataFromNextLevel l%d", m_mem_component);
 
    Byte data_buf[m_next_cache_cntlr->getCacheBlockSize()];
-   m_next_cache_cntlr->retrieveCacheBlock(address, data_buf, ShmemPerfModel::_USER_THREAD, false);
-
-   CacheState::cstate_t cstate = m_next_cache_cntlr->getCacheState(address);
+   CacheState::cstate_t cstate;
+   if (next_absent)
+   {
+      cstate = (mem_op_type == Core::READ) ? CacheState::SHARED : CacheState::MODIFIED;
+   }
+   else
+   {
+      m_next_cache_cntlr->retrieveCacheBlock(address, data_buf, ShmemPerfModel::_USER_THREAD, false);
+      cstate = m_next_cache_cntlr->getCacheState(address);
+   }
 
    // TODO: increment time? tag access on next level, also data access if this is not an upgrade
 
@@ -743,6 +768,18 @@ CacheCntlr::Prefetch(SubsecondTime t_now)
 }
 
 void
+CacheCntlr::dmaPrefetchLine(IntPtr address, SubsecondTime t_issue)
+{
+   // DMA engine fill of a single line, issued at an explicit time t_issue so the caller
+   // can model a SEQUENTIAL bulk transfer: the lines of a descriptor arrive at the DRAM
+   // queue at the bus rate (one every ~block/BW) instead of all at the same instant. That
+   // removes the artificial 32-core x N-line same-timestamp burst that inflated queueing.
+   // doPrefetch issues a DRAM read through the bandwidth/queue model and fills this cache
+   // off the core's critical path; it is a no-op if the line is already resident.
+   doPrefetch(address, t_issue);
+}
+
+void
 CacheCntlr::doPrefetch(IntPtr prefetch_address, SubsecondTime t_start)
 {
    ++stats.prefetches;
@@ -792,6 +829,21 @@ CacheCntlr::processShmemReqFromPrevCache(CacheCntlr* requester, Core::mem_op_t m
    bool first_hit = cache_hit;
    HitWhere::where_t hit_where = HitWhere::MISS;
    SharedCacheBlockInfo* cache_block_info = getCacheBlockInfo(address);
+
+   // Per-(level, class) demand residency profiling (SPM_PROFILE=1). Records, at EVERY cache
+   // level, whether a managed line was resident -- i.e. what data class actually fits where.
+   // Works on the plain baseline (no SPM) as well as SPM runs; classified by the registered
+   // managed regions (SPM_MAP_TENSORS=1). No overhead unless profiling is enabled.
+   if (count && isPrefetch == Prefetch::NONE && SpmRegions::get().profilingEnabled())
+   {
+      int spm_klass = SpmRegions::get().classOf(address);
+      if (spm_klass >= 0)
+      {
+         SpmRegions::get().recordAccess(m_mem_component, spm_klass, cache_hit);
+         if (!m_next_cache_cntlr && !cache_hit)
+            SpmRegions::get().recordSpmMiss(spm_klass);   // LLC-SPM demand miss (not resident)
+      }
+   }
 
    if (!cache_hit && m_perfect)
    {
@@ -844,16 +896,31 @@ CacheCntlr::processShmemReqFromPrevCache(CacheCntlr* requester, Core::mem_op_t m
          ScopedLock sl(getLock());
          // This is a hit, but maybe the prefetcher filled it at a future time stamp. If so, delay.
          SubsecondTime t_now = getShmemPerfModel()->getElapsedTime(ShmemPerfModel::_USER_THREAD);
+         bool spm_late = false;
          if (m_master->mshr.count(address)
             && (m_master->mshr[address].t_issue < t_now && m_master->mshr[address].t_complete > t_now))
          {
             SubsecondTime latency = m_master->mshr[address].t_complete - t_now;
             stats.mshr_latency += latency;
             getMemoryManager()->incrElapsedTime(latency, ShmemPerfModel::_USER_THREAD);
+            spm_late = true;     // resident but the prefetch had not completed -> late hit (partial stall)
          }
          else
          {
-            getMemoryManager()->incrElapsedTime(m_mem_component, CachePerfModel::ACCESS_CACHE_DATA_AND_TAGS, ShmemPerfModel::_USER_THREAD);
+            // A scratchpad (SPM) has no tag array: a resident hit is a direct SRAM
+            // data access, with no tag lookup. Only the LLC's cache is ever a scratchpad.
+            CachePerfModel::CacheAccess_t access_kind =
+               m_master->m_cache->isScratchpad()
+                  ? CachePerfModel::ACCESS_CACHE_DATA
+                  : CachePerfModel::ACCESS_CACHE_DATA_AND_TAGS;
+            getMemoryManager()->incrElapsedTime(m_mem_component, access_kind, ShmemPerfModel::_USER_THREAD);
+         }
+         // LLC-SPM hit timeliness: classify this resident demand hit as timely vs late.
+         if (!m_next_cache_cntlr && count && isPrefetch == Prefetch::NONE && SpmRegions::get().profilingEnabled())
+         {
+            int spm_k = SpmRegions::get().classOf(address);
+            if (spm_k >= 0)
+               SpmRegions::get().recordTiming(spm_k, !spm_late);
          }
       }
 
@@ -1000,10 +1067,20 @@ CacheCntlr::processShmemReqFromPrevCache(CacheCntlr* requester, Core::mem_op_t m
                boost::tie<HitWhere::where_t, SubsecondTime>(hit_where, latency) = accessDRAM(Core::READ, address, isPrefetch != Prefetch::NONE, data_buf);
                getMemoryManager()->incrElapsedTime(latency, ShmemPerfModel::_USER_THREAD);
 
-               // Insert the line. Be sure to use SHARED/MODIFIED as appropriate (upgrades are free anyway), we don't want to have to write back clean lines
-               insertCacheBlock(address, mem_op_type == Core::READ ? CacheState::SHARED : CacheState::MODIFIED, data_buf, m_core_id, ShmemPerfModel::_USER_THREAD);
-               if (isPrefetch != Prefetch::NONE)
-                  getCacheBlockInfo(address)->setOption(CacheBlockInfo::PREFETCH);
+               // Software-managed SPM routing: a demand miss to UNMANAGED data bypasses
+               // the scratchpad -- it is served straight from DRAM to the upper level and
+               // not inserted here. Demand misses to MANAGED data (software-declared
+               // tensors: weights, KV cache, activations) DO fill the SPM so it can hold
+               // them; DMA-placed lines are additionally pinned (no autonomous eviction).
+               bool spm_bypass = isScratchpadSwManaged() && (isPrefetch == Prefetch::NONE)
+                                 && !SpmRegions::get().contains(address);
+               if (!spm_bypass)
+               {
+                  // Insert the line. Be sure to use SHARED/MODIFIED as appropriate (upgrades are free anyway), we don't want to have to write back clean lines.
+                  insertCacheBlock(address, mem_op_type == Core::READ ? CacheState::SHARED : CacheState::MODIFIED, data_buf, m_core_id, ShmemPerfModel::_USER_THREAD, isPrefetch != Prefetch::NONE);
+                  if (isPrefetch != Prefetch::NONE)
+                     getCacheBlockInfo(address)->setOption(CacheBlockInfo::PREFETCH);
+               }
 
                updateUncoreStatistics(hit_where, getShmemPerfModel()->getElapsedTime(ShmemPerfModel::_USER_THREAD));
             }
@@ -1019,7 +1096,11 @@ CacheCntlr::processShmemReqFromPrevCache(CacheCntlr* requester, Core::mem_op_t m
    {
       MYLOG("Yay, hit!!");
       Byte data_buf[getCacheBlockSize()];
-      retrieveCacheBlock(address, data_buf, ShmemPerfModel::_USER_THREAD, first_hit && count);
+      // A demand miss that bypassed a software-managed SPM is satisfied from DRAM and
+      // is not resident here; skip the local read-back (the data reaches the upper level
+      // via copyDataFromNextLevel). Only read when the line is actually present.
+      if (getCacheBlockInfo(address))
+         retrieveCacheBlock(address, data_buf, ShmemPerfModel::_USER_THREAD, first_hit && count);
       /* Store completion time so we can detect overlapping accesses */
       if (modeled && !first_hit && !m_passthrough)
       {
@@ -1094,6 +1175,9 @@ CacheCntlr::walkUsageBits()
 {
    if (!m_next_cache_cntlr && Sim()->getConfig()->hasCacheEfficiencyCallbacks())
    {
+      // A scratchpad has no set/way array to iterate (residency lives in a flat map).
+      if (m_master->m_cache->isScratchpad())
+         return;
       for(UInt32 set_index = 0; set_index < m_master->m_cache->getNumSets(); ++set_index)
       {
          for(UInt32 way = 0; way < m_master->m_cache->getAssociativity(); ++way)
@@ -1380,7 +1464,7 @@ CacheCntlr::retrieveCacheBlock(IntPtr address, Byte* data_buf, ShmemPerfModel::T
  *****************************************************************************/
 
 SharedCacheBlockInfo*
-CacheCntlr::insertCacheBlock(IntPtr address, CacheState::cstate_t cstate, Byte* data_buf, core_id_t requester, ShmemPerfModel::Thread_t thread_num)
+CacheCntlr::insertCacheBlock(IntPtr address, CacheState::cstate_t cstate, Byte* data_buf, core_id_t requester, ShmemPerfModel::Thread_t thread_num, bool is_prefetch_fill)
 {
 MYLOG("insertCacheBlock l%d @ %lx as %c (now %c)", m_mem_component, address, CStateString(cstate), CStateString(getCacheState(address)));
    bool eviction;
@@ -1392,7 +1476,7 @@ MYLOG("insertCacheBlock l%d @ %lx as %c (now %c)", m_mem_component, address, CSt
 
    m_master->m_cache->insertSingleLine(address, data_buf,
          &eviction, &evict_address, &evict_block_info, evict_buf,
-         getShmemPerfModel()->getElapsedTime(thread_num), this);
+         getShmemPerfModel()->getElapsedTime(thread_num), this, is_prefetch_fill);
    SharedCacheBlockInfo* cache_block_info = setCacheState(address, cstate);
 
    if (Sim()->getInstrumentationMode() == InstMode::CACHE_ONLY)
@@ -1484,7 +1568,19 @@ MYLOG("evicting @%lx", evict_address);
       }
       else if (m_master->m_dram_cntlr)
       {
-         if (evict_block_info.getCState() == CacheState::MODIFIED)
+         // No-writeback: managed read-only (weight) / on-chip-only (act) data is DROPPED on
+         // eviction from the SPM rather than spilled to DRAM (saves write bandwidth). Weights
+         // are clean anyway, so this only ever fires for modeled-dirty read-only/scratch lines.
+         bool spm_drop = false;
+         if (m_master->m_cache->isScratchpadSwManaged() && m_master->m_cache->noWriteback())
+         {
+            int kc = SpmRegions::get().classOf(evict_address);
+            spm_drop = (kc == SPM_WEIGHT || kc == SPM_ACT);
+         }
+         if (evict_block_info.getCState() == CacheState::MODIFIED && spm_drop)
+            SpmRegions::get().recordWbDrop();
+
+         if (evict_block_info.getCState() == CacheState::MODIFIED && !spm_drop)
          {
             SubsecondTime t_now = getShmemPerfModel()->getElapsedTime(ShmemPerfModel::_USER_THREAD);
 
@@ -1727,6 +1823,11 @@ assert(offset==0);
 assert(data_length==getCacheBlockSize());
       if (data_buf)
          memcpy(m_master->m_evicting_buf + offset, data_buf, data_length);
+   } else if (isScratchpadSwManaged() && m_master->m_cache->peekSingleLine(address + offset) == NULL) {
+      // Dirty writeback for a line that bypassed the software-managed SPM (it was never
+      // resident here): flush it straight to DRAM rather than into the scratchpad.
+      if (m_master->m_dram_cntlr)
+         accessDRAM(Core::WRITE, address + offset, false, data_buf);
    } else {
       __attribute__((unused)) SharedCacheBlockInfo* cache_block_info = (SharedCacheBlockInfo*) m_master->m_cache->accessSingleLine(
          address + offset, Cache::STORE, data_buf, data_length, getShmemPerfModel()->getElapsedTime(thread_num), false);

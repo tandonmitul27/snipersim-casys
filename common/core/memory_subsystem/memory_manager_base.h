@@ -85,6 +85,14 @@ class MemoryManagerBase
       virtual void enableModels() = 0;
       virtual void disableModels() = 0;
 
+      // DMA/SPM tensor-movement engine: bulk async prefetch of [addr, addr+size)
+      // into the LLC. Default no-op; overridden by managers that model it.
+      virtual void dmaPrefetch(IntPtr addr, UInt64 size) { (void)addr; (void)size; }
+      // Register [addr, addr+size) as software-"managed" data of a given class (0=weight,
+      // 1=KV, 2=activation): the LLC-SPM routes these addresses to the scratchpad and tiers
+      // their residency by class; unmanaged addresses bypass to DRAM. Default no-op.
+      virtual void addManagedRange(IntPtr addr, UInt64 size, int klass) { (void)addr; (void)size; (void)klass; }
+
       // Modeling
       virtual UInt32 getModeledLength(const void* pkt_data) = 0;
 

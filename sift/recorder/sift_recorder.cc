@@ -234,7 +234,13 @@ int main(int argc, char **argv)
    }
 
 
-   thread_data[0].output->Magic(SIM_CMD_ROI_START, 0, 0);
+   // Only auto-start the ROI at application entry when the app does NOT control the
+   // ROI itself.  Under --roi (KnobUseROI) the app's SimRoiStart/SimRoiEnd (handled
+   // in handleMagic -> beginROI/endROI) bracket the detailed region; auto-starting
+   // here would force the whole pre-ROI region (e.g. the multi-hundred-MB weight
+   // init) into detailed mode.  Matches the start-detailed condition above.
+   if (!KnobUseROI.Value() && !KnobMPIImplicitROI.Value())
+      thread_data[0].output->Magic(SIM_CMD_ROI_START, 0, 0);
    // When attaching with --pid, there could be a number of threads already running.
    // Manually call NewThread() because the normal method to start new thread pipes (SYS_clone)
    // will already have happened
